@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Check Claude Code and Codex usage limits from the command line"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{ name = "Luis Aguero" }]
 classifiers = [
     "Environment :: Console",

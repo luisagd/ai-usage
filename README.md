@@ -17,7 +17,7 @@ Codex  91% left  ·  plus
 
 ## Install
 
-Requires Python 3.9+ on Linux or macOS, and the `claude` and/or `codex` CLI signed in.
+Requires Python 3.10+ on Linux or macOS, and the `claude` and/or `codex` CLI signed in.
 
 ```sh
 pipx install git+https://github.com/luisagd/ai-usage
