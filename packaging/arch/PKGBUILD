@@ -1,0 +1,30 @@
+# Maintainer: Luis Aguero
+pkgname=ai-usage
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Check Claude Code and Codex usage limits from the command line'
+arch=('any')
+url='https://github.com/luisagd/ai-usage'
+license=('MIT')
+depends=('python')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+checkdepends=('python-pytest')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('34e249e7e54aebc7e1f913892673123e0089e8c0120d850627d2d1d5a8facc6c')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  python -m pytest
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

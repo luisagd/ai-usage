@@ -25,6 +25,12 @@ pipx install git+https://github.com/luisagd/ai-usage
 
 Or from a clone: `pipx install .`
 
+On Arch Linux, build the package from `packaging/arch`:
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
 ## Usage
 
 | Command | What it does |
