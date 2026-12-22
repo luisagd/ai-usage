@@ -40,6 +40,7 @@ cd packaging/arch && makepkg -si
 | `ai-usage status --cached` | Read the last cached result without touching the network |
 | `ai-usage history` | Summarize saved readings (`--by day\|hour\|range\|sample`, `--chart`, `--csv`, `--json`) |
 | `ai-usage tokens` | Estimate token use from local session logs (`--by model\|day\|hour`) |
+| `ai-usage stats` | Browse token use as charts: a year of activity, streaks, and tokens per day by model |
 | `ai-usage kbd 37` | Preview the keyboard colour for 37% left |
 
 Most commands accept `-a ID` to pick one account, `--since 30m|24h|7d|4w|YYYY-MM-DD` and `--until YYYY-MM-DD`.
@@ -51,6 +52,20 @@ ai-usage history -a claude --window week --since 4w --csv
 ```
 
 Reports never spend a free reset and never change the keyboard.
+
+### Stats
+
+`ai-usage stats` opens a full-screen view like Claude Code's `/stats`, across all your accounts. `←/→` switches between Overview and Models, `a` picks an account, `r` changes the dates, `↑/↓` and `PgUp/PgDn` scroll, `R` reads new logs and `q` closes it.
+
+```sh
+ai-usage stats -a codex --view models --range 30d   # start somewhere else
+ai-usage stats --print                              # print a view and exit
+ai-usage stats --json                               # the same numbers for scripts
+```
+
+The first run reads every session log and can take a while. Later runs only read what changed.
+
+Claude Code deletes session logs after about 30 days, so a plain `ai-usage` run also copies new token counts once a day. With the timer below, they are kept even if you never open `stats`.
 
 ## Configuration
 
@@ -102,9 +117,10 @@ systemctl --user enable --now ai-usage.timer
 | --- | --- |
 | `~/.cache/ai-usage.json` | Latest reading per account, for widgets and scripts |
 | `~/.local/state/ai-usage/YYYY-MM.jsonl` | Append-only history of quota percentages |
+| `~/.local/state/ai-usage/tokens.sqlite` | Token counts for `ai-usage stats`, kept after the CLIs delete old logs |
 | `~/.config/ai-usage/config.json` | Optional configuration |
 
-The paths follow `XDG_CACHE_HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. History holds only quota percentages and reset times, never credentials or conversation content.
+The paths follow `XDG_CACHE_HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. History holds only quota percentages and reset times. The token database holds log paths and, for each call, a time, model name, token counts and hashed ids. Neither holds credentials or conversation content.
 
 ## Notes
 
@@ -112,7 +128,8 @@ The paths follow `XDG_CACHE_HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME`. Histo
 - The usage endpoints are undocumented and can change without notice.
 - When Claude's token has expired, `ai-usage` asks the `claude` CLI to renew it rather than rotating the token itself.
 - After a rate-limit or sign-in error it backs off for 5 to 60 minutes and keeps showing the last good value.
-- Token counts are estimates parsed from local session logs.
+- Token counts are estimates parsed from local session logs on this machine. `stats` also uses the daily totals Claude Code keeps in `stats-cache.json` for days whose logs are gone; those have no input/output split and show as "No breakdown".
+- Codex compresses old session logs. Reading them needs Python 3.14 or the `zstd` command.
 
 ## Development
 

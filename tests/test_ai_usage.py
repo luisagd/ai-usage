@@ -1,8 +1,13 @@
 import io
 import json
+import os
+import shutil
+import sqlite3
+import subprocess
 import time
 import urllib.error
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -236,7 +241,7 @@ def line(**event):
 
 
 def test_claude_token_events_dedupe_by_message_and_skip_synthetic():
-    ts = "2026-01-01T00:00:00+00:00"
+    ts = "2026-01-01T00:00:00.123Z"
     usage = {"input_tokens": 10, "cache_read_input_tokens": 5,
              "cache_creation_input_tokens": 3, "output_tokens": 7}
     stream = io.BytesIO(
@@ -247,9 +252,9 @@ def test_claude_token_events_dedupe_by_message_and_skip_synthetic():
     )
     events = list(ai_usage.token_events(stream, False))
     assert len(events) == 1
-    key, _, model, inputs, cached, output = events[0]
+    key, _, model, inputs, cached, written, output = events[0]
     assert key == ("m1", "r1") and model == "opus"
-    assert (inputs, cached, output) == (18, 5, 7)
+    assert (inputs, cached, written, output) == (18, 5, 3, 7)
 
 
 def test_codex_token_events_use_last_call_and_skip_repeats():
@@ -265,7 +270,7 @@ def test_codex_token_events_use_last_call_and_skip_repeats():
         + count(100, 80, 20) + count(100, 80, 20) + count(250, 120, 30)
     )
     events = list(ai_usage.token_events(stream, True))
-    assert [(e[2], e[3], e[4], e[5]) for e in events] == [("gpt-x", 80, 1, 20), ("gpt-x", 120, 1, 30)]
+    assert [(e[2], e[3], e[4], e[6]) for e in events] == [("gpt-x", 80, 1, 20), ("gpt-x", 120, 1, 30)]
 
 
 # -- command line ---------------------------------------------------------
@@ -304,3 +309,181 @@ def test_history_table(sandbox, capsys):
     ai_usage.main(["history", "--since", "1d", "--csv"])
     rows = capsys.readouterr().out.splitlines()
     assert rows[0].startswith("period,account,window") and "claude,5h" in rows[1]
+
+
+# -- stats ----------------------------------------------------------------
+
+def claude_call(stamp, id_, output=10, model="claude-opus-5-5"):
+    return line(type="assistant", timestamp=stamp.isoformat(), requestId="r", message={
+        "id": id_, "model": model, "usage": {
+            "input_tokens": 1, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20,
+            "output_tokens": output}})
+
+
+def write_log(home, name, *lines):
+    path = home / ".claude" / "projects" / "p" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"".join(lines))
+    return path
+
+
+def load_stats():
+    with closing(ai_usage.open_store()) as db:
+        ai_usage.scan_logs(db)
+        return ai_usage.load_usage(db)
+
+
+NOON = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+TODAY = NOON.date()
+
+
+def test_stats_count_each_call_once_and_outlive_logs(sandbox):
+    first = write_log(sandbox, "s1.jsonl", claude_call(NOON, "a", 1), claude_call(NOON, "a", 10))
+    write_log(sandbox, "s1/subagents/x.jsonl", claude_call(NOON + timedelta(hours=1), "b"))
+    write_log(sandbox, "s2.jsonl", claude_call(NOON, "a", 10), claude_call(NOON - timedelta(days=1), "c"))
+    load_stats()
+    first.unlink()
+    s = ai_usage.summarize([load_stats()["claude"]], "all", TODAY)
+    assert s["models"] == {"Opus 5.5": [3, 300, 60, 30, 0]}
+    assert (s["sessions"], s["longest_session"], s["current_streak"]) == (2, 3600, 2)
+    assert oct((ai_usage.HISTORY / "tokens.sqlite").stat().st_mode & 0o777) == "0o600"
+
+
+def test_stats_pick_up_appended_calls(sandbox):
+    path = write_log(sandbox, "s1.jsonl", claude_call(NOON, "a"))
+    load_stats()
+    with path.open("ab") as f:
+        f.write(claude_call(NOON, "b"))
+    assert sum(load_stats()["claude"].days[TODAY]["Opus 5.5"]) == 262
+
+
+def test_stats_fill_gaps_from_claude_cache(sandbox):
+    yesterday, old = TODAY - timedelta(days=1), TODAY - timedelta(days=40)
+    write_log(sandbox, "s1.jsonl", claude_call(NOON, "a"), claude_call(NOON - timedelta(days=1), "b"))
+    (sandbox / ".claude" / "stats-cache.json").write_text(json.dumps({
+        "lastComputedDate": str(yesterday), "totalSessions": 5, "longestSession": {"duration": 7200_000},
+        "dailyActivity": [{"date": str(TODAY - timedelta(days=41))}, {"date": str(old)}],
+        "dailyModelTokens": [{"date": str(old), "tokensByModel": {"claude-opus-5-5": 1000}},
+                             {"date": str(yesterday), "tokensByModel": {"claude-opus-5-5": 131}}],
+        "modelUsage": {"claude-opus-5-5": {"inputTokens": 100, "cacheReadInputTokens": 900,
+                                           "cacheCreationInputTokens": 100, "outputTokens": 100}}}))
+    usage = [load_stats()["claude"]]
+    s = ai_usage.summarize(usage, "all", TODAY)
+    # Claude's totals through yesterday, plus today's call from the logs.
+    assert s["models"] == {"Opus 5.5": [101, 1000, 120, 110, 0]}
+    assert (s["sessions"], s["longest_session"], s["active_days"], s["span_days"]) == (5, 86400, 4, 42)
+    assert sum(ai_usage.summarize(usage, "7d", TODAY)["totals"]) == 262
+
+
+def test_stats_read_compressed_codex_logs(sandbox):
+    zstd = shutil.which("zstd")
+    if not zstd:
+        pytest.skip("needs the zstd command")
+    path = sandbox / ".codex" / "sessions" / "rollout.jsonl"
+    path.parent.mkdir(parents=True)
+    use = {"input_tokens": 80, "cached_input_tokens": 30, "output_tokens": 20}
+    path.write_bytes(
+        line(type="session_meta", timestamp=NOON.isoformat(), payload={"id": "child", "session_id": "parent"})
+        + line(type="turn_context", timestamp=NOON.isoformat(), payload={"model": "gpt-x"})
+        + line(type="event_msg", timestamp=NOON.isoformat(), payload={"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": 100}, "last_token_usage": use}}))
+    subprocess.run([zstd, "-q", "--rm", str(path)], check=True)
+    usage = load_stats()["codex"]
+    assert usage.days[TODAY]["gpt-x"] == [50, 30, 0, 20, 0]
+    assert list(usage.sessions) == [ai_usage.short_id("parent")]
+
+
+def test_stats_unreadable_log_is_retried(sandbox):
+    path = sandbox / ".codex" / "sessions" / "bad.jsonl.zst"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"not zstd")
+    with closing(ai_usage.open_store()) as db:
+        assert ai_usage.scan_logs(db) == 1
+        assert ai_usage.scan_logs(db) == 1
+
+
+def test_streaks():
+    active = {TODAY - timedelta(days=n) for n in (1, 2, 5, 6, 7)}
+    assert ai_usage.streaks(active, TODAY) == (3, 2)
+    assert ai_usage.streaks(active, TODAY + timedelta(days=1)) == (3, 0)
+    assert ai_usage.streaks(set(), TODAY) == (0, 0)
+
+
+@pytest.mark.parametrize("raw, name", [
+    ("claude-opus-5-5", "Opus 5.5"), ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+    ("claude-sonnet-5", "Sonnet 5"), ("gpt-6.3-astra", "gpt-6.3-astra"), ("x\x1b[2J", "x__2J"),
+])
+def test_model_name(raw, name):
+    assert ai_usage.model_name(raw) == name
+
+
+@pytest.mark.parametrize("count, text", [(0, "0"), (999, "999"), (999_999, "1.0M"), (54e9, "54.0B")])
+def test_compact(count, text):
+    assert ai_usage.compact(count) == text
+
+
+@pytest.mark.parametrize("width, height", [(200, 60), (80, 24), (20, 5)])
+def test_dashboard_renders_every_view(sandbox, width, height):
+    write_log(sandbox, "s1.jsonl", *(claude_call(NOON - timedelta(days=n), f"m{n}", model=f"model-{n % 12}")
+                                     for n in range(90)))
+    dashboard = ai_usage.Dashboard(load_stats(), ai_usage.Ink(True))
+    for _ in ai_usage.VIEWS:
+        for _ in ai_usage.RANGES:
+            assert len(dashboard.frame(width, height, TODAY)) <= height
+            dashboard.press("r")
+        dashboard.press("right")
+    assert dashboard.press("esc") == "quit"
+
+
+def test_parse_keys():
+    assert list(ai_usage.parse_keys(b"\x1b[A\x1bOCr\x1b[6~\x1b")) == ["up", "right", "r", "pgdn", "esc"]
+
+
+def test_stats_command_prints_and_exports(sandbox, capsys):
+    ai_usage.CONFIG.write_text(json.dumps({"accounts": [{"id": "claude", "provider": "claude"}]}))
+    ai_usage.main(["stats"])
+    assert "No session logs" in capsys.readouterr().err
+    write_log(sandbox, "s1.jsonl", claude_call(NOON, "a"))
+    ai_usage.main(["stats", "--view", "models"])
+    out = capsys.readouterr().out
+    assert "Opus 5.5" in out and "\x1b" not in out
+    ai_usage.main(["stats", "--json", "--range", "7d"])
+    assert json.loads(capsys.readouterr().out)["totals"]["cache_read"] == 100
+
+
+def test_plain_run_saves_tokens_once_a_day(sandbox, monkeypatch):
+    monkeypatch.setattr(ai_usage, "load_config", lambda: None)
+    monkeypatch.setattr(ai_usage, "status", lambda args, keyboard: None)
+    scans = []
+    scan = ai_usage.scan_logs
+    monkeypatch.setattr(ai_usage, "scan_logs", lambda db: scans.append(1) or scan(db))
+    write_log(sandbox, "s1.jsonl", claude_call(NOON, "a"))
+    ai_usage.main(["status"])
+    assert not scans, "only a plain run copies tokens"
+    ai_usage.main([])
+    ai_usage.main([])
+    assert len(scans) == 1
+    old = time.time() - 90000
+    os.utime(ai_usage.store_path(), (old, old))
+    ai_usage.main([])  # nothing new to read, but it still counts as today's scan
+    ai_usage.main([])
+    assert len(scans) == 2
+
+
+def test_token_copy_failure_does_not_break_a_plain_run(sandbox, monkeypatch, capsys):
+    def broken():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ai_usage, "open_store", broken)
+    ai_usage.save_tokens_daily()
+    assert "database is locked" in capsys.readouterr().err
+
+
+def test_dead_log_reader_is_reported_not_raised(sandbox, monkeypatch, capsys):
+    def die(job):
+        raise ai_usage.BrokenExecutor("a worker was killed")
+
+    monkeypatch.setattr(ai_usage, "scan_log", die)
+    write_log(sandbox, "s1.jsonl", claude_call(NOON, "a"))
+    ai_usage.save_tokens_daily()
+    assert "stopped early" in capsys.readouterr().err
