@@ -1,6 +1,6 @@
 # Maintainer: Luis Aguero
 pkgname=ai-usage
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Check Claude Code and Codex usage limits from the command line'
 arch=('any')
@@ -10,7 +10,7 @@ depends=('python')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 checkdepends=('python-pytest')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('34e249e7e54aebc7e1f913892673123e0089e8c0120d850627d2d1d5a8facc6c')
+sha256sums=('7652a110c194e4166b7931bc91964d9d61d11191d20709819df7d1f6464e5314')
 
 build() {
   cd "$pkgname-$pkgver"
